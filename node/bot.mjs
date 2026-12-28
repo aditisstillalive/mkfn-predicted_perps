@@ -3,8 +3,9 @@
 //
 // Market-neutral strategy: long/short pairs across BTC/ETH/SOL perps, gross
 // leverage <= 0.6x, each order <= 20% of equity, hard daily stop, z-score
-// hysteresis (enter |z|>1.0, exit |z|<0.3). Every race order carries
-// client_order_id = mf1.<commit8>.<n> with a persisted monotonic counter.
+// hysteresis (enter |z|>1.5, exit |z|<0.3), minimum 2-hour hold per position.
+// Every race order carries client_order_id = mf1.<commit8>.<n> with a persisted
+// monotonic counter.
 //
 // Persisted state (node/state.json) contains ONLY: seq, day, dayStartEquity,
 // tradingHalted, lastFillAt, history — never CT_API_KEY. Writes are atomic
@@ -36,14 +37,15 @@ const INSTRUMENT_STEP = {
 // Risk parameters (tuned for MPPM gamma = 10).
 const MAX_POS_FRAC = 0.20;      // clamp each order to <= 20% of equity (rule: 25% max)
 const GROSS_CAP = 0.60;         // gross leverage cap (0.6x)
-const ENTER_Z = 1.0;            // hysteresis: enter when |z| > 1.0
+const ENTER_Z = 1.5;            // hysteresis: enter when |z| > 1.5
 const EXIT_Z = 0.3;             // hysteresis: exit when |z| < 0.3
+const MIN_HOLD_MS = 2 * 60 * 60 * 1000; // minimum 2-hour hold per position
 const MIN_ORDER_FRAC = 0.02;    // skip deltas smaller than 2% of equity
 const DAILY_STOP_PCT = 0.02;    // hard daily stop: flatten if down 2% in a day
 const HEARTBEAT_HOURS = 12;     // force a small rebalance if no fill in 12h
 const HEARTBEAT_FRAC = 0.02;    // heartbeat trade size: 2% of equity
-const WARMUP_PRICES = 12;       // prices needed before first signal
-const MAX_HISTORY = 64;         // cap price history per symbol
+const WARMUP_PRICES = 48;       // prices needed before first signal (~4h at 5-min poll)
+const MAX_HISTORY = 128;        // cap price history per symbol
 const POLL_INTERVAL_SEC = 300;
 
 function requiredEnv(names) {
@@ -173,6 +175,7 @@ function loadState(defaultSeq) {
         tradingHalted: !!parsed.tradingHalted,
         lastFillAt: Number.isFinite(parsed.lastFillAt) ? Math.floor(parsed.lastFillAt) : null,
         history: parsed.history && typeof parsed.history === 'object' ? parsed.history : {},
+        positionOpenAt: parsed.positionOpenAt && typeof parsed.positionOpenAt === 'object' ? parsed.positionOpenAt : {},
       };
     } catch (_) {
       // Corrupt or unreadable state file: fall through to fresh state.
@@ -186,6 +189,7 @@ function loadState(defaultSeq) {
     tradingHalted: false,
     lastFillAt: null,
     history: {},
+    positionOpenAt: {},
   };
 }
 
@@ -198,6 +202,7 @@ function saveState(state) {
     tradingHalted: state.tradingHalted,
     lastFillAt: state.lastFillAt,
     history: state.history,
+    positionOpenAt: state.positionOpenAt,
   };
   const tmp = STATE_PATH + '.tmp.' + process.pid;
   writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8', { mode: 0o600 });
@@ -302,6 +307,8 @@ async function step(state) {
   }
 
   // Hysteresis: determine direction per symbol (-1 short, 0 flat, 1 long).
+  // Minimum hold: never close a position before MIN_HOLD_MS has elapsed since
+  // it was opened, unless the daily stop fires (targets forced to 0 below).
   const direction = {};
   for (const symbol of symbols) {
     const z = zs[symbol];
@@ -311,10 +318,24 @@ async function step(state) {
     }
     const pos = positions.get(symbol) ?? { qty: 0 };
     const hasPosition = pos.qty !== 0;
+    const heldMs = now - (state.positionOpenAt[symbol] ?? 0);
     if (hasPosition) {
-      direction[symbol] = Math.abs(z) < EXIT_Z ? 0 : (pos.qty > 0 ? 1 : -1);
+      const holdExpired = heldMs >= MIN_HOLD_MS;
+      direction[symbol] = (Math.abs(z) < EXIT_Z && holdExpired) ? 0 : (pos.qty > 0 ? 1 : -1);
     } else {
       direction[symbol] = z > ENTER_Z ? -1 : (z < -ENTER_Z ? 1 : 0);
+    }
+  }
+
+  // Record when a position is opened (for minimum hold enforcement).
+  for (const symbol of symbols) {
+    const pos = positions.get(symbol) ?? { qty: 0 };
+    if (direction[symbol] !== 0 && pos.qty === 0) {
+      state.positionOpenAt[symbol] = now;
+    }
+    // Clear the open time when flat.
+    if (direction[symbol] === 0 && pos.qty === 0) {
+      delete state.positionOpenAt[symbol];
     }
   }
 
@@ -500,6 +521,7 @@ async function main() {
   state.referencePrice = referencePrice;
   state.usePublicPrices = usePublicPrices;
   state.history = state.history || {};
+  state.positionOpenAt = state.positionOpenAt || {};
   state.tradingHalted = state.tradingHalted || false;
 
   console.log(`Starting predicted-perps-week-01 market-neutral bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',')}, commit8=${commit8}, seq=${state.seq})`);
