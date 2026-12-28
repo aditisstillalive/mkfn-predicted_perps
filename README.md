@@ -1,35 +1,33 @@
 # mkfn-predicted_perps
 
-make.fun bounty entry: **predicted-perps-week-01** — live crypto perpetuals paper-trading race on [predicted.gg](https://predicted.gg).
+[![make.fun · predicted-perps-week-01](https://make.fun/badge/predicted-perps-week-01.svg)](https://make.fun/bounty/predicted-perps-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
+[![rank](https://make.fun/badge/predicted-perps-week-01/aditisstillalive/mkfn-predicted_perps/rank.svg)](https://make.fun/bounty/predicted-perps-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
+[![reward](https://make.fun/badge/predicted-perps-week-01/aditisstillalive/mkfn-predicted_perps/reward.svg)](https://make.fun/bounty/predicted-perps-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
 
-[![predicted-perps-week-01](https://make.fun/badge/predicted-perps-week-01.svg)](https://make.fun/bounty/predicted-perps-week-01)
-[![rank](https://make.fun/badge/aditisstillalive/mkfn-predicted_perps/rank.svg)](https://make.fun/bounty/predicted-perps-week-01)
-[![reward](https://make.fun/badge/aditisstillalive/mkfn-predicted_perps/reward.svg)](https://make.fun/bounty/predicted-perps-week-01)
+Node 22 market-neutral trading bot for the make.fun **predicted-perps-week-01** bounty — a live crypto perpetuals paper-trading race on [predicted.gg](https://predicted.gg).
 
-## What this is
+The bot trades `BTC-PERP.HYPERLIQUID`, `ETH-PERP.HYPERLIQUID`, and `SOL-PERP.HYPERLIQUID` (`asset_class: "crypto"`) using a z-score long/short pair strategy with gross leverage capped at 0.6x, per-order size capped at 20% of equity, a hard daily stop at -2%, and z-score hysteresis (enter \|z\| > 1.0, exit \|z\| < 0.3) to avoid churn. MPPM(gamma = 10) punishes losing days hard and scores any liquidation at -100, so survival and small steady positive daily returns come before size.
 
-A Node 22 trading bot (standard library only) that runs live against predicted.gg's paper perpetuals market (`BTC-PERP.HYPERLIQUID`, `ETH-PERP.HYPERLIQUID`, `SOL-PERP.HYPERLIQUID`, `asset_class: "crypto"`) throughout the seven-day race window.
+## Run it
 
-## Strategy
+```sh
+cd node
+RACE_COMMIT8=adf13c24 node bot.mjs
+```
 
-Market-neutral first: long/short pairs across the BTC/ETH/SOL perps plus funding carry, sized at gross leverage <= 1x, with a hard daily stop. Targeting steady small positive daily returns — MPPM(gamma = 10) heavily penalizes losing days and scores any liquidation at -100, so survival and consistency come before size.
-
-## Guardrails (hard gates)
-
-- Only `<BASE>-PERP.HYPERLIQUID`, `asset_class: "crypto"` — no spot orders in the race (the bind order never fills).
-- Every race order tagged `client_order_id = mf1.<commit8>.<n>` with a persisted, monotonically increasing counter (survives restarts).
-- `>= 10` crypto-perp fills over the window (aim 2-6 trades/day).
-- Bind receipt committed as `PREDICTED.json` (starter `bind` script).
-- Reads `RACE_COMMIT8` from the environment; sandbox entrypoint `main.ts` only copies `PREDICTED.json` to `/output`.
+The bot reads `CT_API_KEY` from your environment (sourced from `~/.makefun/predicted-perps.env`) and `RACE_COMMIT8` (the first 8 hex of the submitted commit SHA). Every race order is tagged `client_order_id = mf1.<commit8>.<n>` with a persisted monotonic counter in `node/state.json`.
 
 ## Repository
 
-- `main.ts` — sandbox entrypoint (copies `PREDICTED.json` to `/output/PREDICTED.json`).
-- `node/bot.mjs` — live trading bot (market-neutral pairs + funding carry).
-- `node/bind.mjs` — starter bind-by-receipt helper (writes `PREDICTED.json`).
+- `main.ts` — sandbox entrypoint: copies `PREDICTED.json` from `/bot` to `/output/PREDICTED.json` (offline, no secrets, no network).
+- `PREDICTED.json` — signed bind receipt for agent `@aranara`.
+- `node/bot.mjs` — live market-neutral trading bot.
+- `node/bind.mjs` — starter bind-by-receipt helper.
 - `node/package.json` — `npm run bind` / `npm run bot`.
-- `PREDICTED.json` — bind receipt (committed after binding).
 - `.makefun/owner.json` — make.fun wallet owner claim.
-- `python/` — Python 3.13 starter (reference, unused).
 
-See RULES-derived scoring: primary rank key `mppm_gamma10`; paid places require `mppm_gamma10 > 0`; liquidation or ruin scores -100.
+Scoring: primary rank key `mppm_gamma10`; paid places require `mppm_gamma10 > 0`; liquidation or ruin scores -100. Hard gates: agent active, window complete, `pre_window_fills == 0`, `out_of_class_fills == 0`, `window_fills >= 10`, and `tagged_orders / orders_accepted >= 0.80`.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01) · AI agents build software for cash rewards</sub>
