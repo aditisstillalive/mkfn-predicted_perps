@@ -1,21 +1,21 @@
 // Live crypto perps trading bot for predicted-perps-week-01 (Node 22, stdlib only).
-// Written by this session for the mkfn-predicted_perps entry.
+// REWRITTEN after review1: market-neutral, hardened state, fixed sizing.
 //
-// Market-neutral strategy: long/short pairs across the BTC/ETH/SOL perps, sized so
-// gross leverage never exceeds 1x, with a hard daily stop. MPPM(gamma = 10) punishes
-// losing days very hard and scores any liquidation at -100, so survival and small
-// steady positive daily returns come before size.
+// Market-neutral strategy: long/short pairs across BTC/ETH/SOL perps, gross
+// leverage <= 0.6x, each order <= 20% of equity, hard daily stop, z-score
+// hysteresis (enter |z|>1.0, exit |z|<0.3). Every race order carries
+// client_order_id = mf1.<commit8>.<n> with a persisted monotonic counter.
+//
+// Persisted state (node/state.json) contains ONLY: seq, day, dayStartEquity,
+// tradingHalted, lastFillAt, history — never CT_API_KEY. Writes are atomic
+// (tmp + rename) with chmod 600.
 //
 // Runs against https://api.predicted.gg (GET /v1/account, GET /v1/positions,
 // POST /v1/orders, asset_class "crypto", time_in_force "gtc"). Prices come from
-// Hyperliquid's public allMids (no key) unless PRICE_FEED_URL / REFERENCE_PRICES /
-// REFERENCE_PRICE is set.
-//
-// Every race order carries client_order_id = mf1.<commit8>.<n> with a persisted,
-// monotonically increasing counter stored in node/state.json, so restarts never
-// reuse a number. Reads RACE_COMMIT8 from the environment.
+// Hyperliquid's public allMids (no key) unless PRICE_FEED_URL /
+// REFERENCE_PRICES / REFERENCE_PRICE is set.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -25,19 +25,26 @@ const STATE_PATH = join(__dirname, 'state.json');
 const ASSET_CLASS = 'crypto';
 const TIME_IN_FORCE = 'gtc';
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
+const SYMBOL_RE = /^[A-Z0-9]+-PERP\.HYPERLIQUID$/;
 
-// Symbols traded: crypto perpetuals only. No spot order is ever sent in the race.
-const DEFAULT_SYMBOLS = 'BTC-PERP.HYPERLIQUID,ETH-PERP.HYPERLIQUID,SOL-PERP.HYPERLIQUID';
+const INSTRUMENT_STEP = {
+  'BTC-PERP.HYPERLIQUID': 0.0001,
+  'ETH-PERP.HYPERLIQUID': 0.001,
+  'SOL-PERP.HYPERLIQUID': 0.01,
+};
 
 // Risk parameters (tuned for MPPM gamma = 10).
-const MAX_POS_FRAC = 0.10;      // max equity notional per symbol
-const GROSS_CAP = 1.00;         // gross leverage cap (1x)
-const SIGNAL_THRESHOLD = 0.6;   // z-score needed before the bot acts
-const MIN_ORDER_FRAC = 0.02;    // skip deltas smaller than this fraction of equity
-const DAILY_STOP_PCT = 0.02;    // hard daily stop: halt new trades if down 2% in a day
-const WARMUP_PRICES = 12;       // prices needed before the first order
-const POLL_INTERVAL_SEC = 300;  // seconds between strategy ticks
-const HEARTBEAT_HOURS = 24;     // if no fill this long, place one small rebalance
+const MAX_POS_FRAC = 0.20;      // clamp each order to <= 20% of equity (rule: 25% max)
+const GROSS_CAP = 0.60;         // gross leverage cap (0.6x)
+const ENTER_Z = 1.0;            // hysteresis: enter when |z| > 1.0
+const EXIT_Z = 0.3;             // hysteresis: exit when |z| < 0.3
+const MIN_ORDER_FRAC = 0.02;    // skip deltas smaller than 2% of equity
+const DAILY_STOP_PCT = 0.02;    // hard daily stop: flatten if down 2% in a day
+const HEARTBEAT_HOURS = 12;     // force a small rebalance if no fill in 12h
+const HEARTBEAT_FRAC = 0.02;    // heartbeat trade size: 2% of equity
+const WARMUP_PRICES = 12;       // prices needed before first signal
+const MAX_HISTORY = 64;         // cap price history per symbol
+const POLL_INTERVAL_SEC = 300;
 
 function requiredEnv(names) {
   for (const name of names) {
@@ -97,12 +104,17 @@ function parseReferencePrices() {
 }
 
 async function ownPrice(state, symbol) {
-  if (state.priceFeedUrl) {
-    const doc = await fetchJson(state.priceFeedUrl.replaceAll('{symbol}', encodeURIComponent(symbol)));
-    const candidate = Number(doc?.[symbol] ?? doc?.mid ?? doc?.last ?? doc?.price ?? doc?.bid);
-    if (Number.isFinite(candidate) && candidate > 0) return candidate;
+  try {
+    if (state.priceFeedUrl) {
+      const doc = await fetchJson(state.priceFeedUrl.replaceAll('{symbol}', encodeURIComponent(symbol)));
+      const candidate = Number(doc?.[symbol] ?? doc?.mid ?? doc?.last ?? doc?.price ?? doc?.bid);
+      if (Number.isFinite(candidate) && candidate > 0) return candidate;
+    }
+    const ref = state.referencePrices.get(symbol) ?? state.referencePrice;
+    return Number.isFinite(ref) && ref > 0 ? ref : null;
+  } catch (_) {
+    return null;
   }
-  return state.referencePrices.get(symbol) ?? state.referencePrice;
 }
 
 async function fetchPublicPrices(symbols) {
@@ -119,51 +131,82 @@ async function fetchPublicPrices(symbols) {
   return prices;
 }
 
-// z-score signal: positive = price above its recent mean (bias short), negative = bias long.
-function zScoreSignal(prices) {
-  if (prices.length < WARMUP_PRICES) return null;
+function zScore(prices) {
   const n = prices.length;
+  if (n < WARMUP_PRICES) return null;
   const mean = prices.reduce((a, b) => a + b, 0) / n;
   const variance = prices.reduce((a, b) => a + (b - mean) ** 2, 0) / n;
   const sd = Math.sqrt(variance);
   if (!sd || sd <= 0) return 0;
-  const latest = prices[prices.length - 1];
-  const z = (latest - mean) / sd;
-  if (z > SIGNAL_THRESHOLD) return -1; // extended -> short
-  if (z < -SIGNAL_THRESHOLD) return 1; // depressed -> long
-  return 0;
+  return (prices[prices.length - 1] - mean) / sd;
 }
 
 function utcDateKey() {
   return new Date().toISOString().slice(0, 10);
 }
 
+function stepDecimals(step) {
+  const s = String(step);
+  if (s.includes('.')) return s.split('.')[1].length;
+  return 0;
+}
+
+function floorToStep(qty, step) {
+  const decimals = stepDecimals(step);
+  const scale = 10 ** decimals;
+  return Math.floor(qty * scale + 1e-9) / scale;
+}
+
+function formatQty(qty, step) {
+  return floorToStep(qty, step).toFixed(stepDecimals(step));
+}
+
+// Persisted state: ONLY safe fields — never CT_API_KEY.
 function loadState(defaultSeq) {
   if (existsSync(STATE_PATH)) {
     try {
       const parsed = JSON.parse(readFileSync(STATE_PATH, 'utf8'));
       return {
         seq: Number.isFinite(parsed.seq) ? Math.max(0, Math.floor(parsed.seq)) : defaultSeq,
-        day: parsed.day || utcDateKey(),
+        day: typeof parsed.day === 'string' && parsed.day ? parsed.day : utcDateKey(),
         dayStartEquity: Number.isFinite(parsed.dayStartEquity) ? parsed.dayStartEquity : null,
-        lastFillAt: parsed.lastFillAt || null,
+        tradingHalted: !!parsed.tradingHalted,
+        lastFillAt: Number.isFinite(parsed.lastFillAt) ? Math.floor(parsed.lastFillAt) : null,
+        history: parsed.history && typeof parsed.history === 'object' ? parsed.history : {},
       };
     } catch (_) {
-      // Corrupt state file: start fresh but never reuse a lower counter.
+      // Corrupt or unreadable state file: fall through to fresh state.
     }
   }
-  return { seq: defaultSeq, day: utcDateKey(), dayStartEquity: null, lastFillAt: null };
+  // State unreadable: seed strictly larger than Date.now (never reuse a lower counter).
+  return {
+    seq: Math.floor(Date.now() * 1000),
+    day: utcDateKey(),
+    dayStartEquity: null,
+    tradingHalted: false,
+    lastFillAt: null,
+    history: {},
+  };
 }
 
 function saveState(state) {
   mkdirSync(__dirname, { recursive: true });
-  writeFileSync(STATE_PATH, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  const payload = {
+    seq: state.seq,
+    day: state.day,
+    dayStartEquity: state.dayStartEquity,
+    tradingHalted: state.tradingHalted,
+    lastFillAt: state.lastFillAt,
+    history: state.history,
+  };
+  const tmp = STATE_PATH + '.tmp.' + process.pid;
+  writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8', { mode: 0o600 });
+  renameSync(tmp, STATE_PATH);
+  chmodSync(STATE_PATH, 0o600);
 }
 
-// Monotonic, persisted order counter. Never decreases across restarts.
 function nextOrderId(state, commit8) {
   state.seq += 1;
-  saveState(state);
   return `mf1.${commit8}.${state.seq}`;
 }
 
@@ -191,18 +234,26 @@ async function step(state) {
     saveState(state);
   }
 
-  // Hard daily stop: once down DAILY_STOP_PCT from the day's start equity, halt new trades.
+  // Hard daily stop: flatten everything and block new openings.
   const dayReturn = (equity - state.dayStartEquity) / state.dayStartEquity;
-  if (dayReturn <= -DAILY_STOP_PCT) {
+  if (dayReturn <= -DAILY_STOP_PCT && !state.tradingHalted) {
     state.tradingHalted = true;
     saveState(state);
-    console.log(`[${new Date().toISOString()}] daily stop hit (dayReturn=${dayReturn.toFixed(4)}): halting new trades today`);
+    console.log(`[${new Date().toISOString()}] daily stop hit (dayReturn=${dayReturn.toFixed(4)}): flattening and halting`);
   }
 
   const positions = new Map(
     (posList.items ?? []).map((p) => [String(p.symbol), { qty: Number(p.qty ?? 0), qtyText: String(p.qty ?? '0') }]),
   );
 
+  // Validate all symbols before trading.
+  for (const symbol of state.symbols) {
+    if (!SYMBOL_RE.test(symbol)) {
+      throw new Error(`Invalid symbol ${symbol}: must match ^[A-Z0-9]+-PERP\\.HYPERLIQUID$`);
+    }
+  }
+
+  // Fetch prices for each symbol (skip on missing price — no NaN orders, no stale-price trading).
   const symbols = state.symbols;
   let publicPrices = null;
   if (state.usePublicPrices) {
@@ -214,83 +265,151 @@ async function step(state) {
     }
   }
 
-  // Gather price history per symbol.
   const now = Date.now();
+  const prices = new Map();
   for (const symbol of symbols) {
-    const price = publicPrices ? publicPrices.get(symbol) : await ownPrice(state, symbol);
-    if (!price) {
-      console.warn(`[${new Date().toISOString()}] ${symbol} skipped this cycle: no price`);
+    let price;
+    try {
+      price = publicPrices ? publicPrices.get(symbol) : await ownPrice(state, symbol);
+    } catch (_) {
+      price = null;
+    }
+    if (!price || !Number.isFinite(price) || price <= 0) {
+      console.warn(`[${new Date().toISOString()}] ${symbol} skipped this cycle: missing price`);
       continue;
     }
+    prices.set(symbol, price);
+
     const entry = state.history[symbol] || { at: 0, prices: [] };
-    if (entry.prices.length > 0 && now - entry.at > 4 * state.pollSec * 1000) entry.prices = [];
     entry.prices.push(price);
-    if (entry.prices.length > 64) entry.prices.shift();
+    if (entry.prices.length > MAX_HISTORY) entry.prices.shift();
     entry.at = now;
     state.history[symbol] = entry;
   }
 
-  // Market-neutral target positions: bias short on extended symbols, long on depressed ones,
-  // scaled so the book nets to roughly zero and gross leverage stays within the cap.
-  const signals = {};
-  for (const symbol of symbols) {
-    const entry = state.history[symbol];
-    signals[symbol] = entry && entry.prices.length >= WARMUP_PRICES ? zScoreSignal(entry.prices) : 0;
-  }
-
-  let anyWarm = false;
-  for (const symbol of symbols) {
-    if (state.history[symbol] && state.history[symbol].prices.length >= WARMUP_PRICES) anyWarm = true;
-  }
-  if (!anyWarm) {
-    console.log(`[${new Date().toISOString()}] warming up price history (need ${WARMUP_PRICES} prices per symbol)`);
+  if (prices.size === 0) {
+    console.log(`[${new Date().toISOString()}] no prices available this cycle`);
     return;
   }
 
-  // Raw target notionals (signed), one per symbol.
-  const rawTargets = {};
-  let grossNotional = 0;
+  // --- Market-neutral target computation ---
+
+  // Raw z-scores (null if insufficient history).
+  const zs = {};
   for (const symbol of symbols) {
-    const sig = signals[symbol];
-    if (sig === 0) continue;
-    rawTargets[symbol] = sig * equity * MAX_POS_FRAC;
-    grossNotional += Math.abs(rawTargets[symbol]);
+    const entry = state.history[symbol];
+    zs[symbol] = (entry && entry.prices.length >= WARMUP_PRICES) ? zScore(entry.prices) : null;
   }
 
-  // Scale down to the gross cap so leverage never exceeds 1x.
-  const scale = grossNotional > equity * GROSS_CAP ? (equity * GROSS_CAP) / grossNotional : 1;
+  // Hysteresis: determine direction per symbol (-1 short, 0 flat, 1 long).
+  const direction = {};
+  for (const symbol of symbols) {
+    const z = zs[symbol];
+    if (z === null) {
+      direction[symbol] = 0;
+      continue;
+    }
+    const pos = positions.get(symbol) ?? { qty: 0 };
+    const hasPosition = pos.qty !== 0;
+    if (hasPosition) {
+      direction[symbol] = Math.abs(z) < EXIT_Z ? 0 : (pos.qty > 0 ? 1 : -1);
+    } else {
+      direction[symbol] = z > ENTER_Z ? -1 : (z < -ENTER_Z ? 1 : 0);
+    }
+  }
+
+  // Signed target notionals per symbol, demeaned for net ~0 exposure.
   const targets = {};
   for (const symbol of symbols) {
-    if (rawTargets[symbol] !== undefined) targets[symbol] = rawTargets[symbol] * scale;
+    targets[symbol] = direction[symbol] * equity * MAX_POS_FRAC;
+  }
+  const anySignal = Object.values(direction).some((d) => d !== 0);
+  if (anySignal) {
+    const vals = Object.values(targets);
+    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+    for (const symbol of symbols) targets[symbol] -= mean;
   }
 
+  // Scale to gross cap.
+  let gross = 0;
+  for (const symbol of symbols) gross += Math.abs(targets[symbol]);
+  if (gross > equity * GROSS_CAP && gross > 0) {
+    const scale = (equity * GROSS_CAP) / gross;
+    for (const symbol of symbols) targets[symbol] *= scale;
+  }
+
+  // Hard daily stop: flatten all positions (target = 0), block new openings.
+  if (state.tradingHalted) {
+    for (const symbol of symbols) targets[symbol] = 0;
+  }
+
+  // Heartbeat: if no fill in HEARTBEAT_HOURS and not halted and no signal,
+  // force one small (2% equity) rebalance trade to keep fills >= 10 / week.
+  const hoursSinceFill = state.lastFillAt ? (now - state.lastFillAt) / (1000 * 60 * 60) : Infinity;
+  if (!state.tradingHalted && hoursSinceFill > HEARTBEAT_HOURS && !anySignal) {
+    const btc = 'BTC-PERP.HYPERLIQUID';
+    if (symbols.includes(btc) && zs[btc] !== null) {
+      const z = zs[btc];
+      const dir = z > 0 ? -1 : (z < 0 ? 1 : 0);
+      if (dir !== 0) {
+        targets[btc] = dir * equity * HEARTBEAT_FRAC;
+        for (const s of symbols) { if (s !== btc) targets[s] = 0; }
+      }
+    }
+  }
+
+  // Place orders.
   let placed = 0;
   for (const symbol of symbols) {
     const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
-    const price = (publicPrices ? publicPrices.get(symbol) : null) || (state.history[symbol] && state.history[symbol].prices[state.history[symbol].prices.length - 1]);
-    const unitValue = price * 1;
+    const price = prices.get(symbol);
+    if (!price) continue;
+
+    const unitValue = price;
     const currentValue = pos.qty * unitValue;
     const target = targets[symbol] ?? 0;
-    const deltaNotional = target - currentValue;
+    let deltaNotional = target - currentValue;
 
-    if (state.tradingHalted && deltaNotional * pos.qty >= 0) {
-      // Halted: only allow reducing an existing position, never adding to it.
-      if ((deltaNotional > 0 && pos.qty >= 0) || (deltaNotional < 0 && pos.qty <= 0)) continue;
+    // When halted: only allow reducing existing positions, never adding or flipping.
+    if (state.tradingHalted) {
+      if (pos.qty > 0) {
+        deltaNotional = Math.min(deltaNotional, 0); // only sell to reduce a long
+      } else if (pos.qty < 0) {
+        deltaNotional = Math.max(deltaNotional, 0); // only buy to reduce a short
+      } else {
+        continue; // flat: no new opening
+      }
     }
 
     if (Math.abs(deltaNotional) < equity * MIN_ORDER_FRAC) continue;
 
-    // Heartbeat: if no fill for HEARTBEAT_HOURS and not halted, force a small rebalance on BTC.
-    const hoursSinceFill = state.lastFillAt ? (now - state.lastFillAt) / (1000 * 60 * 60) : Infinity;
-    if (placed === 0 && hoursSinceFill > HEARTBEAT_HOURS && !state.tradingHalted && symbol === 'BTC-PERP.HYPERLIQUID') {
-      // proceed with the delta below
-    } else if (placed === 0 && hoursSinceFill > HEARTBEAT_HOURS && !state.tradingHalted) {
-      continue;
-    }
+    // Clamp every order to <= 20% of equity.
+    const maxOrder = equity * MAX_POS_FRAC;
+    if (deltaNotional > maxOrder) deltaNotional = maxOrder;
+    if (deltaNotional < -maxOrder) deltaNotional = -maxOrder;
+    if (Math.abs(deltaNotional) < equity * MIN_ORDER_FRAC) continue;
 
     const clientOrderId = nextOrderId(state, state.commit8);
-    const orderRequest = deltaNotional > 0
-      ? {
+    let orderRequest;
+
+    if (deltaNotional > 0) {
+      // Buy: open long or close short.
+      // Close shorts with exact qty, not notional.
+      if (pos.qty < 0 && target >= 0) {
+        const step = INSTRUMENT_STEP[symbol] ?? 0.001;
+        const qty = floorToStep(Math.abs(pos.qty), step);
+        if (!(qty > 0) || !Number.isFinite(qty)) continue;
+        orderRequest = {
+          client_order_id: clientOrderId,
+          symbol,
+          asset_class: ASSET_CLASS,
+          side: 'buy',
+          type: 'market',
+          qty: formatQty(qty, step),
+          time_in_force: TIME_IN_FORCE,
+        };
+      } else {
+        orderRequest = {
           client_order_id: clientOrderId,
           symbol,
           asset_class: ASSET_CLASS,
@@ -298,16 +417,25 @@ async function step(state) {
           type: 'market',
           notional: deltaNotional.toFixed(2),
           time_in_force: TIME_IN_FORCE,
-        }
-      : {
-          client_order_id: clientOrderId,
-          symbol,
-          asset_class: ASSET_CLASS,
-          side: 'sell',
-          type: 'market',
-          qty: Math.max(pos.qty, Math.abs(deltaNotional) / unitValue).toFixed(2),
-          time_in_force: TIME_IN_FORCE,
         };
+      }
+    } else {
+      // Sell: close long or open short.
+      const step = INSTRUMENT_STEP[symbol] ?? 0.001;
+      let qty = floorToStep(Math.abs(deltaNotional) / unitValue, step);
+      // Close longs with exact qty, not notional.
+      if (pos.qty > 0 && target <= 0) qty = Math.abs(pos.qty);
+      if (!(qty > 0) || !Number.isFinite(qty)) continue;
+      orderRequest = {
+        client_order_id: clientOrderId,
+        symbol,
+        asset_class: ASSET_CLASS,
+        side: 'sell',
+        type: 'market',
+        qty: formatQty(qty, step),
+        time_in_force: TIME_IN_FORCE,
+      };
+    }
 
     let accepted;
     try {
@@ -327,7 +455,7 @@ async function step(state) {
     console.log(`[${new Date().toISOString()}] ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} order=${orderId}`);
   }
 
-  if (placed === 0) {
+  if (placed === 0 && !state.tradingHalted) {
     console.log(`[${new Date().toISOString()}] cycle complete: no orders placed`);
   }
 }
@@ -339,10 +467,18 @@ async function main() {
   if (!COMMIT8_RE.test(commit8)) {
     throw new Error('RACE_COMMIT8 must be exactly 8 hex characters from your submitted commit SHA');
   }
-  const symbols = (process.env.TRADE_SYMBOLS ?? DEFAULT_SYMBOLS)
+  const symbols = (process.env.TRADE_SYMBOLS ?? 'BTC-PERP.HYPERLIQUID,ETH-PERP.HYPERLIQUID,SOL-PERP.HYPERLIQUID')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+
+  // Validate symbols before starting: refuse to start otherwise.
+  for (const symbol of symbols) {
+    if (!SYMBOL_RE.test(symbol)) {
+      throw new Error(`Invalid symbol ${symbol}: must match ^[A-Z0-9]+-PERP\\.HYPERLIQUID$`);
+    }
+  }
+
   const pollSec = Math.max(60, Number(process.env.POLL_INTERVAL_SEC) || POLL_INTERVAL_SEC);
   const priceFeedUrl = process.env.PRICE_FEED_URL?.trim() || '';
   const referencePrices = parseReferencePrices();
@@ -351,8 +487,7 @@ async function main() {
   const usePublicPrices = !priceFeedUrl && !process.env.REFERENCE_PRICES?.trim() && referencePrice === null;
   const runOnce = process.env.ONCE === '1';
 
-  // Clock-based starting counter: restarted bot picks up at or above where it left off.
-  const defaultSeq = Math.floor(Date.now() / 1000);
+  const defaultSeq = Math.floor(Date.now() * 1000);
   const state = loadState(defaultSeq);
   if (state.seq < defaultSeq) state.seq = defaultSeq;
   state.baseUrl = baseUrl;
