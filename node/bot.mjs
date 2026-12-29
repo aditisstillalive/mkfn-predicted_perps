@@ -3,12 +3,13 @@
 //
 // Market-neutral strategy: long/short pairs across BTC/ETH/SOL perps, gross
 // leverage <= 0.6x, each order <= 20% of equity, hard daily stop, z-score
-// hysteresis (enter |z|>1.5, exit |z|<0.3), minimum 2-hour hold per position.
-// Every race order carries client_order_id = mf1.<commit8>.<n> with a persisted
-// monotonic counter.
+// hysteresis (enter |z|>1.5, exit |z|<0.3), minimum 2-hour hold per position,
+// skip rebalances < 5% of equity. Every race order carries
+// client_order_id = mf1.<commit8>.<n> with a persisted monotonic counter.
 //
 // Persisted state (node/state.json) contains ONLY: seq, day, dayStartEquity,
-// tradingHalted, lastFillAt, history — never CT_API_KEY. Writes are atomic
+// tradingHalted, lastFillAt, history, positionEntryAt — never CT_API_KEY.
+// Writes are atomic
 // (tmp + rename) with chmod 600.
 //
 // Runs against https://api.predicted.gg (GET /v1/account, GET /v1/positions,
@@ -40,7 +41,7 @@ const GROSS_CAP = 0.60;         // gross leverage cap (0.6x)
 const ENTER_Z = 1.5;            // hysteresis: enter when |z| > 1.5
 const EXIT_Z = 0.3;             // hysteresis: exit when |z| < 0.3
 const MIN_HOLD_MS = 2 * 60 * 60 * 1000; // minimum 2-hour hold per position
-const MIN_ORDER_FRAC = 0.02;    // skip deltas smaller than 2% of equity
+const MIN_ORDER_FRAC = 0.05;    // skip deltas smaller than 5% of equity
 const DAILY_STOP_PCT = 0.02;    // hard daily stop: flatten if down 2% in a day
 const HEARTBEAT_HOURS = 12;     // force a small rebalance if no fill in 12h
 const HEARTBEAT_FRAC = 0.02;    // heartbeat trade size: 2% of equity
@@ -175,7 +176,7 @@ function loadState(defaultSeq) {
         tradingHalted: !!parsed.tradingHalted,
         lastFillAt: Number.isFinite(parsed.lastFillAt) ? Math.floor(parsed.lastFillAt) : null,
         history: parsed.history && typeof parsed.history === 'object' ? parsed.history : {},
-        positionOpenAt: parsed.positionOpenAt && typeof parsed.positionOpenAt === 'object' ? parsed.positionOpenAt : {},
+        positionEntryAt: parsed.positionEntryAt && typeof parsed.positionEntryAt === 'object' ? parsed.positionEntryAt : {},
       };
     } catch (_) {
       // Corrupt or unreadable state file: fall through to fresh state.
@@ -189,7 +190,7 @@ function loadState(defaultSeq) {
     tradingHalted: false,
     lastFillAt: null,
     history: {},
-    positionOpenAt: {},
+    positionEntryAt: {},
   };
 }
 
@@ -202,7 +203,7 @@ function saveState(state) {
     tradingHalted: state.tradingHalted,
     lastFillAt: state.lastFillAt,
     history: state.history,
-    positionOpenAt: state.positionOpenAt,
+    positionEntryAt: state.positionEntryAt,
   };
   const tmp = STATE_PATH + '.tmp.' + process.pid;
   writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8', { mode: 0o600 });
@@ -318,24 +319,12 @@ async function step(state) {
     }
     const pos = positions.get(symbol) ?? { qty: 0 };
     const hasPosition = pos.qty !== 0;
-    const heldMs = now - (state.positionOpenAt[symbol] ?? 0);
+    const heldMs = now - (state.positionEntryAt[symbol] ?? 0);
     if (hasPosition) {
       const holdExpired = heldMs >= MIN_HOLD_MS;
       direction[symbol] = (Math.abs(z) < EXIT_Z && holdExpired) ? 0 : (pos.qty > 0 ? 1 : -1);
     } else {
       direction[symbol] = z > ENTER_Z ? -1 : (z < -ENTER_Z ? 1 : 0);
-    }
-  }
-
-  // Record when a position is opened (for minimum hold enforcement).
-  for (const symbol of symbols) {
-    const pos = positions.get(symbol) ?? { qty: 0 };
-    if (direction[symbol] !== 0 && pos.qty === 0) {
-      state.positionOpenAt[symbol] = now;
-    }
-    // Clear the open time when flat.
-    if (direction[symbol] === 0 && pos.qty === 0) {
-      delete state.positionOpenAt[symbol];
     }
   }
 
@@ -362,6 +351,23 @@ async function step(state) {
   // Hard daily stop: flatten all positions (target = 0), block new openings.
   if (state.tradingHalted) {
     for (const symbol of symbols) targets[symbol] = 0;
+  }
+
+  // Record entry time per symbol whenever its position goes from 0 to nonzero
+  // or changes sign, based on the FINAL target (after demeaning). This catches
+  // flips caused by the demeaning step, which runs after direction computation.
+  for (const symbol of symbols) {
+    const pos = positions.get(symbol) ?? { qty: 0 };
+    const target = targets[symbol] ?? 0;
+    const willOpen = pos.qty === 0 && target !== 0;
+    const willFlip = pos.qty !== 0 && target !== 0 && Math.sign(pos.qty) !== Math.sign(target);
+    if (willOpen || willFlip) {
+      state.positionEntryAt[symbol] = now;
+    }
+    // Clear entry time when flat.
+    if (pos.qty === 0 && target === 0) {
+      delete state.positionEntryAt[symbol];
+    }
   }
 
   // Heartbeat: if no fill in HEARTBEAT_HOURS and not halted and no signal,
@@ -400,6 +406,14 @@ async function step(state) {
       } else {
         continue; // flat: no new opening
       }
+    }
+
+    // Minimum hold: skip ANY change to this symbol's position (including
+    // demeaned targets) until 2h have passed since entry, unless the daily
+    // stop is active (handled above: reduces only). Entry time is recorded
+    // when a position goes 0->nonzero or changes sign, based on final target.
+    if (!state.tradingHalted && state.positionEntryAt[symbol] && now - state.positionEntryAt[symbol] < MIN_HOLD_MS) {
+      continue;
     }
 
     if (Math.abs(deltaNotional) < equity * MIN_ORDER_FRAC) continue;
@@ -521,7 +535,7 @@ async function main() {
   state.referencePrice = referencePrice;
   state.usePublicPrices = usePublicPrices;
   state.history = state.history || {};
-  state.positionOpenAt = state.positionOpenAt || {};
+  state.positionEntryAt = state.positionEntryAt || {};
   state.tradingHalted = state.tradingHalted || false;
 
   console.log(`Starting predicted-perps-week-01 market-neutral bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',')}, commit8=${commit8}, seq=${state.seq})`);
